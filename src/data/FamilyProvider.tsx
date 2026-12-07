@@ -2,13 +2,15 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import type { HeartRateMonitor, HeartRateReading, MonitorStatus } from '@/devices/heartRate';
-import { distanceM, type LocationFix } from '@/devices/location';
+import { initialIndoorTrack, isPaused, isUsable, stepIndoor, type IndoorTrack } from '@/devices/indoor';
+import { distanceM, pointInPolygon, type GpsSample, type LocationFeed, type LocationFix, type LocationSource } from '@/devices/location';
 import { createMonitor } from '@/devices/monitor';
 import { createSimulatedLocationFeed } from '@/devices/simulatedLocation';
 import { createSimulatedMonitor } from '@/devices/simulated';
 import { createSimulatedEsp32Feed, createWebSocketEsp32Feed, type Esp32Feed } from '@/devices/esp32';
 import { emptyZoneCounts, minutesSince, zoneOf, type ZoneCounts } from './format';
 import { DEFAULT_ME_ID, initialAlerts, initialMembers, LOADED_AT, NOW_MIN, nicoProfile, pedroProfile, places } from './mock';
+import { lookupBuilding, type Building } from './buildings';
 import { baseline, overnightHeart, RESTING_ALERT_BPM } from './pedroHistory';
 import type { AlertItem, GpsInfo, LiveSource, Member, Place, SentPing, Visit } from './types';
 
@@ -205,15 +207,56 @@ function trackVisits(visits: Visit[], fix: LocationFix): Visit[] {
   return next;
 }
 
+type IndoorBuilding = NonNullable<NonNullable<GpsInfo['indoor']>['building']>;
+
+/**
+ * Names the building someone went into. A saved place inside it wins the
+ * visit (Dad's Office is in Cushing Hall); unnamed buildings (houses) borrow
+ * the nearest saved place's name, so Mom shows "Inside Home".
+ */
+function describeBuilding(b: Building, lastFix: LocationFix): IndoorBuilding {
+  const inside = places.find((p) => pointInPolygon(p.coords, b.poly));
+  const nearby = nearestPlace(lastFix);
+  const place = inside ?? (!b.name && nearby && nearby.d <= AT_PLACE_M ? nearby.place : undefined);
+  return {
+    name: b.name ?? place?.name ?? 'a building',
+    poly: b.poly,
+    // Park the pin in the building; a concave outline's centroid can fall outside it.
+    center: pointInPolygon(b.center, b.poly) ? b.center : { lat: lastFix.lat, lng: lastFix.lng },
+    placeId: place?.id,
+  };
+}
+
+/** Closes whatever visit is open and starts one for the building, unless they're already "at" that place. */
+function openIndoorVisit(visits: Visit[], b: IndoorBuilding, min: number): Visit[] {
+  const open = visits.find((v) => v.to === null);
+  if (open && b.placeId && open.placeId === b.placeId) return visits;
+  const closed = open ? visits.map((v) => (v === open ? { ...v, to: min } : v)) : visits;
+  return [...closed, b.placeId ? { placeId: b.placeId, from: min, to: null } : { building: b.name, from: min, to: null }];
+}
+
+const closeOpenVisit = (visits: Visit[], min: number) => visits.map((v) => (v.to === null ? { ...v, to: min } : v));
+
 function withGps(m: Member, gps: GpsInfo | undefined, visits: Visit[] | undefined): Member {
   if (!gps) return m;
+  let label = placeLabel(gps.fix);
+  let coords = { lat: gps.fix.lat, lng: gps.fix.lng };
+  let activity = m.activity;
+  if (gps.indoor) {
+    const b = gps.indoor.building;
+    label = b ? `Inside ${b.name}` : b === null ? 'GPS signal lost' : 'Gone indoors';
+    if (b) coords = b.center;
+    // Mock members' status line follows them in; live sensors keep their own.
+    if (!m.live && m.state !== 'attention') activity = label;
+  }
   return {
     ...m,
     gps,
+    activity,
     visits: visits ?? m.visits,
-    // Each fix is the band checking in.
-    lastSyncMin: Math.min(m.lastSyncMin, minutesSince(gps.fix.at)),
-    location: { label: placeLabel(gps.fix), coords: { lat: gps.fix.lat, lng: gps.fix.lng } },
+    // Each reading attempt is the band checking in.
+    lastSyncMin: Math.min(m.lastSyncMin, minutesSince(gps.sampleAt)),
+    location: { label, coords },
   };
 }
 
@@ -259,6 +302,62 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
   const [visits, setVisits] = useState<Record<string, Visit[]>>(() =>
     Object.fromEntries(initialMembers.map((m) => [m.id, m.visits])),
   );
+  /** Per-member indoor/outdoor state and the outline of the building they're in. */
+  const indoorTracks = useRef(new Map<string, IndoorTrack>());
+  const indoorPolys = useRef(new Map<string, [number, number][]>());
+
+  /**
+   * Every GPS reading attempt, from any feed, goes through here: it decides
+   * indoor/outdoor, freezes the position while indoors, and keeps visits.
+   */
+  const handleGpsSample = useCallback(
+    (id: string, sample: GpsSample, source: LocationSource, feed?: LocationFeed) => {
+      const before = indoorTracks.current.get(id) ?? initialIndoorTrack();
+      const { track, event } = stepIndoor(before, sample, indoorPolys.current.get(id));
+      indoorTracks.current.set(id, track);
+      // Tell the band to stop reading GPS every interval while indoors.
+      if (isPaused(before) !== isPaused(track)) feed?.setIndoor?.(id, isPaused(track));
+
+      const fix = track.lastGood;
+      if (!fix) return; // nothing to show until the first usable fix
+
+      setGps((prev) => {
+        const old = prev[id]?.indoor;
+        const indoor =
+          track.mode === 'indoor'
+            ? { since: track.since!, building: event === 'entered' ? undefined : old?.building, leaving: track.goodSince !== null }
+            : undefined;
+        return { ...prev, [id]: { source, fix, sampleAt: sample.at, sats: sample.sats, indoor } };
+      });
+
+      if (event === 'entered') {
+        const since = track.since!;
+        lookupBuilding(fix).then((found) => {
+          const now = indoorTracks.current.get(id);
+          if (now?.mode !== 'indoor' || now.since !== since) return; // already left
+          const building = found ? describeBuilding(found, fix) : null;
+          if (building) indoorPolys.current.set(id, building.poly);
+          setGps((prev) => {
+            const cur = prev[id];
+            if (cur?.indoor?.since !== since) return prev;
+            return { ...prev, [id]: { ...cur, indoor: { ...cur.indoor, building } } };
+          });
+          if (building) setVisits((prev) => ({ ...prev, [id]: openIndoorVisit(prev[id] ?? [], building, minuteOf(since)) }));
+        });
+      } else if (event === 'exited') {
+        indoorPolys.current.delete(id);
+        setVisits((prev) => ({ ...prev, [id]: trackVisits(closeOpenVisit(prev[id] ?? [], minuteOf(sample.at)), fix) }));
+      } else if (track.mode === 'outdoor' && isUsable(sample.fix)) {
+        const next = sample.fix;
+        setVisits((prev) => {
+          const v = prev[id] ?? [];
+          const after = trackVisits(v, next);
+          return after === v ? prev : { ...prev, [id]: after };
+        });
+      }
+    },
+    [],
+  );
 
   // ── Pedro: BLE heart rate (WHOOP) ──────────────────────────────
   const [pedroLive, setPedroLive] = useState(initialLive);
@@ -288,16 +387,13 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
   // Simulated GPS for mock members (mom, dad, luke) + fallback for pedro/nico.
   useEffect(() => {
     const feed = createSimulatedLocationFeed();
-    feed.start((memberId, fix) => {
-      setGps((prev) => ({ ...prev, [memberId]: { source: feed.source, fix } }));
-      setVisits((prev) => {
-        const before = prev[memberId] ?? [];
-        const after = trackVisits(before, fix);
-        return after === before ? prev : { ...prev, [memberId]: after };
-      });
+    feed.start((memberId, sample) => {
+      // Nico's ESP32 owns his location once it's connected.
+      if (memberId === 'nico' && esp32Ref.current) return;
+      handleGpsSample(memberId, sample, feed.source, feed);
     });
     return () => feed.stop();
-  }, []);
+  }, [handleGpsSample]);
 
   // ── Pedro BLE connection ──────────────────────────────────────
   const connectBle = useCallback(
@@ -345,6 +441,9 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
     esp32Ref.current?.disconnect();
     const feed = mode === 'simulated' ? createSimulatedEsp32Feed() : createWebSocketEsp32Feed();
     esp32Ref.current = feed;
+    // Start Nico's indoor tracking fresh from the sensor's own readings.
+    indoorTracks.current.delete('nico');
+    indoorPolys.current.delete('nico');
     setNicoLive((prev) => ({ ...prev, source: 'esp32', status: 'connecting', error: undefined }));
     const isCurrent = () => esp32Ref.current === feed;
     feed
@@ -354,14 +453,11 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
           setNow(r.at);
           setNicoLive((prev) => addReading(prev, r));
         },
-        onGps: (fix) => {
+        onGps: (sample) => {
           if (!isCurrent()) return;
-          setGps((prev) => ({ ...prev, nico: { source: 'gps', fix } }));
-          setVisits((prev) => {
-            const before = prev.nico ?? [];
-            const after = trackVisits(before, fix);
-            return after === before ? prev : { ...prev, nico: after };
-          });
+          // The board has no command channel yet, so it keeps reading at 1 Hz;
+          // the app just stops using positions until it sees sky again.
+          handleGpsSample('nico', sample, 'gps');
         },
         onStatus: (status, detail) => {
           if (!isCurrent()) return;
@@ -378,7 +474,7 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
           error: err?.message ?? 'Couldn\u2019t connect to ESP32.',
         }));
       });
-  }, []);
+  }, [handleGpsSample]);
 
   const disconnectEsp32 = useCallback(() => {
     esp32Ref.current?.disconnect();

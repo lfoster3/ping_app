@@ -8,12 +8,14 @@
 //   createWebSocketEsp32Feed(url)   – real data via the serial bridge
 //   createSimulatedEsp32Feed()      – dev-only fake data
 
+import { bundledBuildingContaining } from '@/data/buildings';
 import type { HeartRateReading } from './heartRate';
-import type { LocationFix } from './location';
+import type { GpsSample } from './location';
 
 export type Esp32Handlers = {
   onHr: (r: HeartRateReading) => void;
-  onGps: (fix: LocationFix) => void;
+  /** Every telemetry line's GPS block, including `fix:0` (no sky — usually indoors). */
+  onGps: (sample: GpsSample) => void;
   onStatus: (status: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error', detail?: string) => void;
 };
 
@@ -62,17 +64,28 @@ export function createWebSocketEsp32Feed(url = DEFAULT_BRIDGE_URL): Esp32Feed {
           });
         }
 
-        // GPS
+        // GPS — a lost fix is data too: it's how indoor detection notices
+        // someone walked into a building.
         const gps = msg.gps;
-        if (gps && gps.fix === 1 && typeof gps.lat === 'number') {
-          const hdop = typeof gps.hdop === 'number' ? gps.hdop : 1;
-          handlers.onGps({
-            lat: gps.lat,
-            lng: gps.lon,
-            accuracyM: +(hdop * 2.5).toFixed(1),
-            speedMps: typeof gps.spd_kmh === 'number' ? +(gps.spd_kmh / 3.6).toFixed(2) : 0,
-            at: Date.now(),
-          });
+        if (gps) {
+          const at = Date.now();
+          const sats = typeof gps.sats === 'number' ? gps.sats : undefined;
+          if (gps.fix === 1 && typeof gps.lat === 'number' && typeof gps.lon === 'number') {
+            const hdop = typeof gps.hdop === 'number' ? gps.hdop : 1;
+            handlers.onGps({
+              fix: {
+                lat: gps.lat,
+                lng: gps.lon,
+                accuracyM: +(hdop * 2.5).toFixed(1),
+                speedMps: typeof gps.spd_kmh === 'number' ? +(gps.spd_kmh / 3.6).toFixed(2) : 0,
+                at,
+              },
+              sats,
+              at,
+            });
+          } else if (gps.fix === 0) {
+            handlers.onGps({ fix: null, sats, at });
+          }
         }
       } catch {
         // ignore malformed lines
@@ -119,10 +132,14 @@ export function createWebSocketEsp32Feed(url = DEFAULT_BRIDGE_URL): Esp32Feed {
 /** Starting point: near Riverside Park (Nico's usual spot). */
 const START = { lat: 41.70336, lng: -86.23919 };
 
-/** Route waypoints — a jogging loop near the park. */
+/** Route waypoints — a jogging loop near the park, with a stop inside Keenan Hall. */
+const KEENAN_DOOR = { lat: 41.70426, lng: -86.2371 };
+const INSIDE_KEENAN = { lat: 41.70395, lng: -86.2375 };
 const ROUTE = [
   START,
-  { lat: 41.70426, lng: -86.2371 },
+  KEENAN_DOOR,
+  INSIDE_KEENAN,
+  KEENAN_DOOR,
   { lat: 41.7039, lng: -86.23444 },
   { lat: 41.703, lng: -86.23216 },
   { lat: 41.70228, lng: -86.23444 },
@@ -142,8 +159,12 @@ function lerp(a: { lat: number; lng: number }, b: { lat: number; lng: number }, 
   return { lat: a.lat + (b.lat - a.lat) * t, lng: a.lng + (b.lng - a.lng) * t };
 }
 
+/** Readings to spend inside Keenan Hall each lap (2 s apart → 2.5 min). */
+const KEENAN_STOP_TICKS = 75;
+
 /**
- * Dev-only simulated ESP32: 1 Hz heart rate + ~1 Hz GPS on a jogging route.
+ * Dev-only simulated ESP32: 1 Hz heart rate + GPS every 2 s on a jogging route.
+ * Like the real board it sends `fix:0` while inside a building.
  * Labelled "ESP32 (simulated)" so it's never mistaken for real data.
  */
 export function createSimulatedEsp32Feed(): Esp32Feed {
@@ -176,9 +197,11 @@ export function createSimulatedEsp32Feed(): Esp32Feed {
       const stepM = speedMps * 2;
       let seg = 0;
       let along = 0;
+      let pause = 0;
 
       gpsTimer = setInterval(() => {
-        let left = stepM;
+        let left = pause > 0 ? 0 : stepM;
+        if (pause > 0) pause -= 1;
         while (left > 0) {
           const a = ROUTE[seg];
           const b = ROUTE[(seg + 1) % ROUTE.length];
@@ -190,20 +213,33 @@ export function createSimulatedEsp32Feed(): Esp32Feed {
             left -= len - along;
             seg = (seg + 1) % ROUTE.length;
             along = 0;
+            if (ROUTE[seg] === INSIDE_KEENAN) {
+              pause = KEENAN_STOP_TICKS;
+              break;
+            }
           }
         }
         const a = ROUTE[seg];
         const b = ROUTE[(seg + 1) % ROUTE.length];
         const len = distM(a, b);
         const here = lerp(a, b, len ? along / len : 0);
+        const at = Date.now();
+        if (bundledBuildingContaining(here)) {
+          handlers.onGps({ fix: null, sats: Math.floor(Math.random() * 3), at });
+          return;
+        }
         const jLat = (Math.random() - 0.5) * (6 / 111_320);
         const jLng = (Math.random() - 0.5) * (6 / (111_320 * Math.cos((here.lat * Math.PI) / 180)));
         handlers.onGps({
-          lat: here.lat + jLat,
-          lng: here.lng + jLng,
-          accuracyM: +(1.5 + Math.random() * 3).toFixed(1),
-          speedMps: +(speedMps * (0.85 + Math.random() * 0.3)).toFixed(1),
-          at: Date.now(),
+          fix: {
+            lat: here.lat + jLat,
+            lng: here.lng + jLng,
+            accuracyM: +(1.5 + Math.random() * 3).toFixed(1),
+            speedMps: pause > 0 ? 0 : +(speedMps * (0.85 + Math.random() * 0.3)).toFixed(1),
+            at,
+          },
+          sats: 8 + Math.floor(Math.random() * 4),
+          at,
         });
       }, 2000);
 

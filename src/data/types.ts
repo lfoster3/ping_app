@@ -14,7 +14,10 @@ export type Place = {
 };
 
 export type Visit = {
-  placeId: string;
+  /** A saved place (Home, School…). */
+  placeId?: string;
+  /** Or a building they went into that isn't a saved place. */
+  building?: string;
   /** Minutes since midnight today (negative = yesterday). */
   from: number;
   /** null while they're still there. */
@@ -38,7 +41,19 @@ export type LiveInfo = {
 /** Latest position from the GPS feed (real or simulated). */
 export type GpsInfo = {
   source: LocationSource;
+  /** Last usable fix. While indoors, where they were last seen outside. */
   fix: LocationFix;
+  /** Last reading attempt, usable or not. */
+  sampleAt: number;
+  sats?: number;
+  /** Set while GPS can't see the sky — they're inside a building. */
+  indoor?: {
+    since: number;
+    /** undefined while we're still looking it up; null if no building is there (signal lost). */
+    building?: { name: string; poly: [number, number][]; center: LatLng; placeId?: string } | null;
+    /** Good fixes are coming back; confirming they've left. */
+    leaving: boolean;
+  };
 };
 
 export type Member = {
