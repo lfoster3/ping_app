@@ -18,6 +18,8 @@ export type MapPin = {
   ink: string;
   lat: number;
   lng: number;
+  /** Inside a building: drawn dimmed, parked on it. */
+  indoor?: boolean;
 };
 
 export type MapPlace = { id: string; name: string; lat: number; lng: number };
@@ -27,6 +29,8 @@ type Props = {
   pins: MapPin[];
   focusedId: string;
   places: MapPlace[];
+  /** Outline of the building the focused member is inside. */
+  building?: { name: string; poly: [number, number][] } | null;
   highlightPlaceId?: string;
   /** Bump to fly back to the focused member and resume following them. */
   recenterKey: number;
@@ -67,18 +71,19 @@ function spreadOffsets(pins: MapPin[]): Map<string, number> {
 }
 
 function pinHtml(p: MapPin, focused: boolean, offsetPx: number) {
-  const avatar = `<div class="ping-avatar${focused ? ' is-focused' : ''}" style="background:${p.bg};color:${p.ink}">${esc(p.initial)}</div>`;
+  const avatar = `<div class="ping-avatar${focused ? ' is-focused' : ''}${p.indoor ? ' is-indoor' : ''}" style="background:${p.bg};color:${p.ink}">${esc(p.initial)}</div>`;
   const body = focused
-    ? `<div class="ping-pulse"></div>${avatar}<div class="ping-callout"><b>${esc(p.name)}</b><span>${esc(p.label)}</span></div>`
+    ? `${p.indoor ? '' : '<div class="ping-pulse"></div>'}${avatar}<div class="ping-callout"><b>${esc(p.name)}</b><span>${esc(p.label)}</span></div>`
     : avatar;
   return offsetPx ? `<div class="ping-spread" style="transform:translateX(${offsetPx}px)">${body}</div>` : body;
 }
 
-export default function LiveMap({ pins, focusedId, places, highlightPlaceId, recenterKey, showAll, height, insetTop = 0, onSelect }: Props) {
+export default function LiveMap({ pins, focusedId, places, building, highlightPlaceId, recenterKey, showAll, height, insetTop = 0, onSelect }: Props) {
   const el = useRef<HTMLDivElement>(null);
   const map = useRef<L.Map | null>(null);
   const markers = useRef(new Map<string, { marker: L.Marker; html: string }>());
   const placeMarkers = useRef(new Map<string, L.Marker>());
+  const outline = useRef<L.Polygon | null>(null);
   /** Keep the focused member centred until the user drags the map. */
   const following = useRef(true);
   const onSelectRef = useRef(onSelect);
@@ -109,6 +114,7 @@ export default function LiveMap({ pins, focusedId, places, highlightPlaceId, rec
       map.current = null;
       all.clear();
       placesAll.clear();
+      outline.current = null;
     };
   }, []);
 
@@ -149,6 +155,17 @@ export default function LiveMap({ pins, focusedId, places, highlightPlaceId, rec
       }
     }
   }, [pins, focusedId]);
+
+  // The building the focused member is inside.
+  const buildingKey = building ? JSON.stringify(building.poly) : '';
+  useEffect(() => {
+    const m = map.current;
+    if (!m) return;
+    outline.current?.remove();
+    outline.current = building
+      ? L.polygon(building.poly, { color: PRIMARY, weight: 2, fillOpacity: 0.18, interactive: false }).addTo(m)
+      : null;
+  }, [buildingKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Saved places.
   useEffect(() => {
@@ -214,6 +231,7 @@ html, body { margin: 0; padding: 0; }
   border: 2px solid #fff; box-sizing: border-box; box-shadow: 0 2px 6px rgba(17,24,39,.25);
   display: flex; align-items: center; justify-content: center; font: 600 12px Inter, system-ui, sans-serif; cursor: pointer;
 }
+.ping-avatar.is-indoor { opacity: .75; filter: grayscale(.6); }
 .ping-avatar.is-focused { left: -18px; top: -18px; width: 36px; height: 36px; border-radius: 18px; border: 3px solid ${PRIMARY}; font-size: 14px; }
 .ping-pulse {
   position: absolute; left: -30px; top: -30px; width: 60px; height: 60px; border-radius: 30px;

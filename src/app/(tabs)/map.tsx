@@ -9,6 +9,7 @@ import { FamilyMap, hasLocation } from '@/components/FamilyMap';
 import { MemberPicker } from '@/components/MemberPicker';
 import { Screen, ScreenHeader } from '@/components/Screen';
 import { useFamily } from '@/data/FamilyProvider';
+import { INDOOR_POLL_MS } from '@/devices/indoor';
 import { GPS_INTERVAL_MS, GPS_TARGET_ACCURACY_M } from '@/devices/location';
 import { ago, clock, statusLine } from '@/data/format';
 import type { GpsInfo, Member, Place } from '@/data/types';
@@ -68,12 +69,12 @@ export default function MapScreen() {
         )}
       </Card>
 
-      {focused.gps && <GpsCard gps={focused.gps} />}
+      {focused.gps && (focused.gps.indoor ? <IndoorCard gps={focused.gps} /> : <GpsCard gps={focused.gps} />)}
 
       {focused.location && (
         <Card style={styles.timeline}>
           <TimelineRow
-            icon="location"
+            icon={focused.gps?.indoor ? 'business' : 'location'}
             iconBg={colors.greenSoft}
             iconColor={colors.green}
             title="Last seen"
@@ -82,18 +83,20 @@ export default function MapScreen() {
             first
           />
           {visits.map((v) => {
-            const place = placeById(v.placeId);
-            if (!place) return null;
-            const selected = highlightId === place.id;
+            const place = v.placeId ? placeById(v.placeId) : undefined;
+            const title = place?.name ?? v.building;
+            if (!title) return null;
+            const selected = !!place && highlightId === place.id;
+            const subtitle = v.to === null ? `Since ${clock(v.from)}` : `${clock(v.from)} – ${clock(v.to)}`;
             return (
               <TimelineRow
-                key={`${v.placeId}-${v.from}`}
-                icon={PLACE_ICON[place.kind]}
+                key={`${v.placeId ?? v.building}-${v.from}`}
+                icon={place ? PLACE_ICON[place.kind] : 'business'}
                 iconBg={selected ? colors.primarySoft : '#F1F3F8'}
                 iconColor={selected ? colors.primary : colors.inkSoft}
-                title={place.name}
-                subtitle={v.to === null ? `Since ${clock(v.from)}` : `${clock(v.from)} – ${clock(v.to)}`}
-                onPress={() => setHighlightId(selected ? undefined : place.id)}
+                title={title}
+                subtitle={v.building && !place ? `Indoors · ${subtitle}` : subtitle}
+                onPress={place ? () => setHighlightId(selected ? undefined : place.id) : undefined}
                 selected={selected}
               />
             );
@@ -123,7 +126,8 @@ function useSecondsSince(at: number) {
 function GpsCard({ gps }: { gps: GpsInfo }) {
   const { fix } = gps;
   const age = useSecondsSince(fix.at);
-  const interval = GPS_INTERVAL_MS / 1000;
+  // The real ESP32 sends a reading every second; the simulated band every GPS_INTERVAL_MS.
+  const interval = gps.source === 'gps' ? 1 : GPS_INTERVAL_MS / 1000;
   // Three missed fixes in a row means the feed has stalled.
   const stale = age > interval * 3;
   const kmh = Math.round(fix.speedMps * 3.6);
@@ -135,7 +139,7 @@ function GpsCard({ gps }: { gps: GpsInfo }) {
         </View>
         <View style={{ flex: 1 }}>
           <Text style={styles.tlTitle}>{gps.source === 'simulated' ? 'Simulated GPS' : 'Live GPS'}</Text>
-          <Text style={styles.tlSub}>Updates every {interval} s</Text>
+          <Text style={styles.tlSub}>{interval === 1 ? 'Updates every second' : `Updates every ${interval} s`}</Text>
         </View>
         <Text style={[styles.gpsAge, stale && { color: colors.amberInk }]}>
           {age < 2 ? 'Just now' : stale ? `No fix for ${age} s` : `${age} s ago`}
@@ -152,6 +156,52 @@ function GpsCard({ gps }: { gps: GpsInfo }) {
           warn={fix.accuracyM > GPS_TARGET_ACCURACY_M}
         />
         <GpsStat label="Position" value={`${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`} wide />
+      </View>
+    </Card>
+  );
+}
+
+/** Shown instead of the live GPS card while someone is inside a building. */
+function IndoorCard({ gps }: { gps: GpsInfo }) {
+  const indoor = gps.indoor!;
+  const b = indoor.building;
+  const since = new Date(indoor.since).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  const lastCheck = useSecondsSince(gps.sampleAt);
+  const simulated = gps.source === 'simulated';
+  const title = indoor.leaving
+    ? 'Signal back — confirming they left'
+    : b
+      ? `Inside ${b.name}`
+      : b === null
+        ? 'GPS signal lost'
+        : 'Gone indoors';
+  const detail = indoor.leaving
+    ? 'Back to live updates in a few seconds'
+    : simulated
+      ? `GPS paused · checks for sky every ${INDOOR_POLL_MS / 1000} s`
+      : 'GPS paused · waiting for sky';
+  return (
+    <Card style={styles.gps}>
+      <View style={styles.gpsHead}>
+        <View style={[styles.tlIcon, { backgroundColor: indoor.leaving ? colors.greenSoft : '#F1F3F8' }]}>
+          <Ionicons
+            name={indoor.leaving ? 'navigate' : 'business'}
+            size={15}
+            color={indoor.leaving ? colors.green : colors.inkSoft}
+          />
+        </View>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.tlTitle} numberOfLines={1}>
+            {title}
+          </Text>
+          <Text style={styles.tlSub}>{detail}</Text>
+        </View>
+        <Text style={styles.gpsAge}>Since {since}</Text>
+      </View>
+      <View style={styles.gpsStats}>
+        <GpsStat label="Last check" value={lastCheck < 2 ? 'Just now' : `${lastCheck} s ago`} />
+        <GpsStat label="Satellites" value={gps.sats === undefined ? '—' : String(gps.sats)} />
+        <GpsStat label="Last seen outside" value={`${gps.fix.lat.toFixed(4)}, ${gps.fix.lng.toFixed(4)}`} wide />
       </View>
     </Card>
   );

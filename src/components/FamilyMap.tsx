@@ -27,7 +27,8 @@ type Props = {
 };
 
 function toPin(m: LocatedMember): MapPin {
-  const pos = m.gps?.fix ?? m.location.coords;
+  // Indoors the pin parks on the building; otherwise it follows the last fix.
+  const pos = m.gps?.indoor ? m.location.coords : (m.gps?.fix ?? m.location.coords);
   return {
     id: m.id,
     initial: m.name[0],
@@ -37,6 +38,7 @@ function toPin(m: LocatedMember): MapPin {
     ink: m.avatar.ink,
     lat: pos.lat,
     lng: pos.lng,
+    indoor: !!m.gps?.indoor,
   };
 }
 
@@ -67,6 +69,7 @@ export function FamilyMap({ focused, others, places, showOthers, highlight, heig
           pins={pins}
           focusedId={focused.id}
           places={mapPlaces}
+          building={focused.gps?.indoor?.building ? { name: focused.gps.indoor.building.name, poly: focused.gps.indoor.building.poly } : null}
           highlightPlaceId={highlight?.id}
           recenterKey={recenterKey}
           showAll={showOthers}
