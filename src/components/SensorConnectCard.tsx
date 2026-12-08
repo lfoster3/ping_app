@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 
 import { useFamily } from '@/data/FamilyProvider';
 import type { Member } from '@/data/types';
+import { cloudUnavailableReason } from '@/devices/esp32Cloud';
 import { colors, fonts, radius, space } from '@/theme';
 import { Card } from './Card';
 
@@ -11,23 +12,29 @@ const BLE_STEPS = [
   'Keep the band close, then tap Connect and choose it from the list.',
 ];
 
-const ESP32_STEPS = [
-  'Plug the ESP32 into your computer and run: node tools/serial-bridge.js',
+const ESP32_STEPS_CLOUD = [
+  'Switch the band on. It joins its Wi-Fi network and uploads readings every few seconds.',
+  'Put the band on, then tap Connect. Heart rate needs skin contact; GPS needs a view of the sky.',
+];
+
+const ESP32_STEPS_BRIDGE = [
+  'Plug the ESP32 into your computer and run: node tools/serial-bridge.js COM3 (use your port).',
   'Put your finger on the sensor, then tap Connect.',
 ];
 
 /** Shown for a live member whenever their sensor isn't streaming. */
 export function SensorConnectCard({ member }: { member: Member }) {
   const { connectBle, bleUnsupported, connectEsp32 } = useFamily();
+  const cloudReady = !cloudUnavailableReason();
   const live = member.live;
   if (!live) return null;
 
   const isEsp32 = member.id === 'nico';
   const busy = live.status === 'connecting' || live.status === 'reconnecting';
-  const steps = isEsp32 ? ESP32_STEPS : BLE_STEPS;
+  const steps = isEsp32 ? (cloudReady ? ESP32_STEPS_CLOUD : ESP32_STEPS_BRIDGE) : BLE_STEPS;
   const unsupported = isEsp32 ? null : bleUnsupported;
   const onConnect = isEsp32 ? () => connectEsp32() : () => connectBle('ble');
-  const connectLabel = isEsp32 ? 'Connect Sensor' : 'Connect WHOOP';
+  const connectLabel = isEsp32 ? 'Connect Band' : 'Connect WHOOP';
   const icon: keyof typeof Ionicons.glyphMap = isEsp32 ? 'wifi' : 'bluetooth';
 
   return (
@@ -37,7 +44,7 @@ export function SensorConnectCard({ member }: { member: Member }) {
           <Ionicons name={isEsp32 ? 'hardware-chip-outline' : 'watch-outline'} size={20} color={colors.primary} />
         </View>
         <View style={{ flex: 1 }}>
-          <Text style={styles.title}>Connect {member.name}&apos;s {isEsp32 ? 'sensor' : 'WHOOP'}</Text>
+          <Text style={styles.title}>Connect {member.name}&apos;s {isEsp32 ? 'band' : 'WHOOP'}</Text>
           <Text style={styles.sub}>
             {isEsp32
               ? 'Heart rate and GPS over Wi-Fi, updated every second'
@@ -80,6 +87,12 @@ export function SensorConnectCard({ member }: { member: Member }) {
           {live.status === 'reconnecting' ? 'Reconnecting\u2026' : busy ? 'Connecting\u2026' : connectLabel}
         </Text>
       </Pressable>
+
+      {__DEV__ && isEsp32 && cloudReady && (
+        <Pressable onPress={() => connectEsp32('bridge')} accessibilityRole="button" style={styles.secondary}>
+          <Text style={styles.secondaryText}>Using the USB serial bridge instead? (dev only)</Text>
+        </Pressable>
+      )}
 
       {__DEV__ && (
         <Pressable
