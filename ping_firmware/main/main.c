@@ -7,6 +7,9 @@
  *   {"t":"btn","state":"down"|"up"}        button events
  *   {"t":"audio_start"|"audio"|"audio_end"} voice message (PCM16 mono, base64)
  *   {"t":"ppg", ...}                       raw samples, only if STREAM_RAW_PPG
+ *
+ * With main/secrets.h present the band also joins Wi-Fi and uploads the same data straight to
+ * Supabase (band-telemetry + voice-note), so no USB bridge is needed. See README.
  * Every line starts with '{' so a host can ignore any stray log text.
  */
 #include <math.h>
@@ -26,10 +29,14 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "cloud.h"
 #include "config.h"
 #include "hr_algo.h"
 #include "max30102.h"
 #include "nmea.h"
+#include "output.h"
+#include "voice_store.h"
+#include "wifi.h"
 
 static const char *TAG = "ping";
 
@@ -47,7 +54,7 @@ static void out_write(const char *buf, size_t len)
     xSemaphoreGive(s_tx_lock);
 }
 
-static void out_printf(const char *fmt, ...)
+void ping_printf(const char *fmt, ...)
 {
     char line[512];
     va_list ap;
@@ -142,7 +149,7 @@ static void hr_task(void *arg)
             for (int i = 0; i < n; i++) {
                 hr_algo_push(&algo, ir[i]);
 #if STREAM_RAW_PPG
-                out_printf("{\"t\":\"ppg\",\"ts\":%lu,\"ir\":%lu,\"red\":%lu}",
+                ping_printf("{\"t\":\"ppg\",\"ts\":%lu,\"ir\":%lu,\"red\":%lu}",
                            (unsigned long)now_ms(), (unsigned long)ir[i], (unsigned long)red[i]);
 #endif
             }
@@ -192,9 +199,15 @@ static void telemetry_task(void *arg)
         else
             snprintf(gps, sizeof gps, "{\"fix\":0,\"sats\":%d,\"utc\":\"%s\"}", g.sats, utc);
 
-        out_printf("{\"t\":\"telemetry\",\"ts\":%lu,\"gps\":%s,"
-                   "\"hr\":{\"bpm\":%d,\"valid\":%d,\"finger\":%d}}",
-                   (unsigned long)t, gps, bpm, valid, finger);
+        ping_printf("{\"t\":\"telemetry\",\"ts\":%lu,\"gps\":%s,"
+                   "\"hr\":{\"bpm\":%d,\"valid\":%d,\"finger\":%d},\"wifi\":%d}",
+                   (unsigned long)t, gps, bpm, valid, finger, wifi_mgr_connected());
+
+        const band_packet_t pk = {
+            .ts_ms = t, .fix = fix, .lat = g.lat, .lon = g.lon, .alt_m = g.alt_m, .spd_kmh = g.speed_kmh,
+            .hdop = g.hdop, .sats = g.sats, .bpm = bpm, .hr_valid = valid, .finger = finger,
+        };
+        cloud_enqueue(&pk);
     }
 }
 
@@ -262,6 +275,7 @@ static void play_beep(int freq_hz, int ms)
 
 #define AUDIO_LINE_MAX 800
 
+#if STREAM_AUDIO_TO_SERIAL
 static size_t b64_encode(char *dst, const uint8_t *src, size_t n)
 {
     static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -291,6 +305,7 @@ static void emit_audio_chunk(uint32_t id, uint32_t seq, const int16_t *pcm, size
     line[pos++] = '"'; line[pos++] = '}'; line[pos++] = '\n';
     out_write(line, pos);
 }
+#endif
 
 static bool button_down(void) { return gpio_get_level(PIN_BUTTON) == 0; }
 
@@ -299,17 +314,23 @@ static void record_message(uint32_t id)
     static int32_t rx[AUDIO_CHUNK_SAMPLES * 2];
     static int16_t pcm[AUDIO_CHUNK_SAMPLES];
 
-    out_printf("{\"t\":\"btn\",\"ts\":%lu,\"state\":\"down\"}", (unsigned long)now_ms());
+    ping_printf("{\"t\":\"btn\",\"ts\":%lu,\"state\":\"down\"}", (unsigned long)now_ms());
     if (!s_mic_ok) {
         while (button_down()) vTaskDelay(pdMS_TO_TICKS(10));
         return;
     }
 
     play_beep(880, 80);                              /* "start talking" cue, before mic opens */
+    bool stored = false;
+#if CLOUD_ENABLED
+    stored = (vs_begin(AUDIO_RATE_HZ) == ESP_OK);    /* record into flash; uploaded when Wi-Fi is up */
+    if (!stored) ping_printf("{\"t\":\"error\",\"msg\":\"cannot store voice message\"}");
+#endif
+    (void)stored;
     i2s_channel_enable(s_mic);
 
     uint32_t t0 = now_ms();
-    out_printf("{\"t\":\"audio_start\",\"id\":%lu,\"ts\":%lu,\"rate\":%d,\"bits\":16,\"ch\":1,"
+    ping_printf("{\"t\":\"audio_start\",\"id\":%lu,\"ts\":%lu,\"rate\":%d,\"bits\":16,\"ch\":1,"
                "\"fmt\":\"pcm_s16le_b64\"}", (unsigned long)id, (unsigned long)t0, AUDIO_RATE_HZ);
 
     int skip = AUDIO_RATE_HZ * MIC_SETTLE_MS / 1000;
@@ -320,7 +341,7 @@ static void record_message(uint32_t id)
     for (;;) {
         size_t br = 0;
         if (i2s_channel_read(s_mic, rx, sizeof rx, &br, 1000) != ESP_OK) {
-            out_printf("{\"t\":\"error\",\"msg\":\"mic read failed\"}");
+            ping_printf("{\"t\":\"error\",\"msg\":\"mic read failed\"}");
             break;
         }
         for (size_t f = 0; f < br / 8; f++) {
@@ -330,7 +351,13 @@ static void record_message(uint32_t id)
             pcm[fill++] = (int16_t)v;
             total++;
             if (fill == AUDIO_CHUNK_SAMPLES) {
-                emit_audio_chunk(id, seq++, pcm, fill);
+#if STREAM_AUDIO_TO_SERIAL
+                emit_audio_chunk(id, seq, pcm, fill);
+#endif
+#if CLOUD_ENABLED
+                if (stored) vs_write(pcm, fill * sizeof pcm[0]);
+#endif
+                seq++;
                 fill = 0;
             }
         }
@@ -339,12 +366,27 @@ static void record_message(uint32_t id)
         if (now_ms() - t0 > MAX_RECORD_MS) break;
     }
 
-    if (fill > 0) emit_audio_chunk(id, seq++, pcm, fill);
+    if (fill > 0) {
+#if STREAM_AUDIO_TO_SERIAL
+        emit_audio_chunk(id, seq, pcm, fill);
+#endif
+#if CLOUD_ENABLED
+        if (stored) vs_write(pcm, fill * sizeof pcm[0]);
+#endif
+        seq++;
+    }
     i2s_channel_disable(s_mic);
+#if CLOUD_ENABLED
+    if (stored) {
+        if (vs_end() == ESP_OK) cloud_kick();
+        else ping_printf("{\"t\":\"error\",\"msg\":\"voice message not saved\"}");
+        if (vs_dropped_bytes()) ping_printf("{\"t\":\"error\",\"msg\":\"voice message lost %lu bytes\"}", (unsigned long)vs_dropped_bytes());
+    }
+#endif
 
     uint32_t t1 = now_ms();
-    out_printf("{\"t\":\"btn\",\"ts\":%lu,\"state\":\"up\"}", (unsigned long)t1);
-    out_printf("{\"t\":\"audio_end\",\"id\":%lu,\"ts\":%lu,\"chunks\":%lu,\"samples\":%lu,\"dur_ms\":%lu}",
+    ping_printf("{\"t\":\"btn\",\"ts\":%lu,\"state\":\"up\"}", (unsigned long)t1);
+    ping_printf("{\"t\":\"audio_end\",\"id\":%lu,\"ts\":%lu,\"chunks\":%lu,\"samples\":%lu,\"dur_ms\":%lu}",
                (unsigned long)id, (unsigned long)t1, (unsigned long)seq,
                (unsigned long)total, (unsigned long)(total * 1000 / AUDIO_RATE_HZ));
 
@@ -407,15 +449,22 @@ void app_main(void)
     /* Audio */
     if (audio_init() != ESP_OK) ESP_LOGE(TAG, "audio init failed");
 
-    out_printf("{\"t\":\"boot\",\"fw\":\"%s\",\"baud\":%d,\"hr_sensor\":%d,\"mic\":%d,\"amp\":%d,"
-               "\"audio_rate\":%d,\"telemetry_ms\":%d}",
-               FW_VERSION, SERIAL_BAUD, s_hr_ok, s_mic_ok, s_amp_ok, AUDIO_RATE_HZ, TELEMETRY_PERIOD_MS);
+#if CLOUD_ENABLED
+    /* Wi-Fi upload straight to Supabase (see secrets.example.h) */
+    if (vs_init() != ESP_OK) ESP_LOGE(TAG, "voice store init failed (partition table?)");
+    wifi_mgr_start();
+    cloud_start();
+#endif
+
+    ping_printf("{\"t\":\"boot\",\"fw\":\"%s\",\"baud\":%d,\"hr_sensor\":%d,\"mic\":%d,\"amp\":%d,"
+               "\"audio_rate\":%d,\"telemetry_ms\":%d,\"cloud\":%d}",
+               FW_VERSION, SERIAL_BAUD, s_hr_ok, s_mic_ok, s_amp_ok, AUDIO_RATE_HZ, TELEMETRY_PERIOD_MS, CLOUD_ENABLED);
 
     xTaskCreatePinnedToCore(gps_task,       "gps",   4096, NULL, 3, NULL, 0);
     if (s_hr_ok)
         xTaskCreatePinnedToCore(hr_task,    "hr",    4096, NULL, 4, NULL, 0);
     else
-        out_printf("{\"t\":\"error\",\"msg\":\"MAX30102 not found at 0x57 (check wiring / pull-ups)\"}");
+        ping_printf("{\"t\":\"error\",\"msg\":\"MAX30102 not found at 0x57 (check wiring / pull-ups)\"}");
     xTaskCreatePinnedToCore(telemetry_task, "telem", 4096, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(voice_task,     "voice", 6144, NULL, 5, NULL, 1);
 }

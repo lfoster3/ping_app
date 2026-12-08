@@ -1,7 +1,7 @@
 #pragma once
 /* Ping firmware configuration. Pins match the Interconnect Guide. */
 
-#define FW_VERSION              "ping-0.1.0"
+#define FW_VERSION              "ping-0.2.0"
 
 /* ---- Pins ---- */
 #define PIN_I2C_SDA             21   /* MAX30102 */
@@ -43,3 +43,16 @@
 #define MIC_SETTLE_MS           100      /* discard mic start-up transient */
 #define MAX_RECORD_MS           30000    /* hard cap on one voice message */
 #define BEEP_AMPLITUDE          6000     /* of 32767; keep modest for kids' ears */
+
+/* ---- Wi-Fi cloud mode (see secrets.example.h) ---- */
+#if __has_include("secrets.h")
+#include "secrets.h"
+#define CLOUD_ENABLED           1
+#else
+#define CLOUD_ENABLED           0
+#endif
+#define CLOUD_UPLOAD_PERIOD_MS  5000     /* telemetry is sent in batches this often */
+#define CLOUD_QUEUE_LEN         120      /* packets kept while offline (~2 min at 1 Hz) */
+#define CLOUD_BATCH_MAX         40       /* packets per request */
+#define AUDIO_PARTITION_NAME    "audio"
+#define STREAM_AUDIO_TO_SERIAL  (!CLOUD_ENABLED)   /* base64 audio on USB only when not uploading directly */
