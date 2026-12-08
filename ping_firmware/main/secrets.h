@@ -8,5 +8,5 @@
 #define SUPABASE_URL       "https://apumqryxumqxzyguvnyg.supabase.co"   /* no trailing slash */
 #define SUPABASE_KEY       "sb_publishable_EjwSgtO9dAg-Lsm6dEk0SLA_lyvzZ2zZ"              /* EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY */
 
-#define BAND_MEMBER_ID_STR "nico"                    /* who wears the band (the app's live ESP32 member) */
+#define BAND_MEMBER_ID_STR "luke"                    /* who wears the band (the app's live ESP32 member) */
 #define VOICE_TO_STR       "mom"                     /* who receives its voice messages */
