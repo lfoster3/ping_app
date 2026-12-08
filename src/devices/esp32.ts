@@ -2,10 +2,12 @@
 //
 // The ESP32 streams newline-delimited JSON over USB serial. A tiny
 // Node bridge (tools/serial-bridge.js) relays it over WebSocket so the
-// React Native app can connect from any platform.
+// React Native app can connect from any platform. (The Wi-Fi band skips
+// the laptop entirely: see esp32Cloud.ts.)
 //
-// Two implementations:
-//   createWebSocketEsp32Feed(url)   – real data via the serial bridge
+// Implementations of Esp32Feed:
+//   createWebSocketEsp32Feed(url)   – real data via the USB serial bridge (this file)
+//   createCloudEsp32Feed()          – real data uploaded by the band over Wi-Fi (esp32Cloud.ts)
 //   createSimulatedEsp32Feed()      – dev-only fake data
 
 import { bundledBuildingContaining } from '@/data/buildings';
