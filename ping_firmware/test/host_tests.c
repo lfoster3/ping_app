@@ -5,6 +5,7 @@
 #include <string.h>
 #include "nmea.h"
 #include "hr_algo.h"
+#include "band_json.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: " __VA_ARGS__); printf("\n"); } } while (0)
@@ -82,10 +83,34 @@ static void test_hr(void)
     CHECK(!v, "invalid during settle/warm-up");
 }
 
+static void test_band_json(void)
+{
+    band_packet_t pk[2] = {
+        { .ts_ms = 4000, .fix = true, .lat = 41.6764, .lon = -86.252, .alt_m = 215.3f, .spd_kmh = 3.6f, .hdop = 1.1f, .sats = 8, .bpm = 72, .hr_valid = true, .finger = true },
+        { .ts_ms = 5000, .fix = false, .sats = 0, .bpm = 99, .hr_valid = false, .finger = true },
+    };
+    char buf[1024];
+    size_t n = band_json_build(buf, sizeof buf, "pedro", pk, 2, 6500);
+    CHECK(n > 0 && n == strlen(buf), "json built");
+    FILE *f = fopen("/tmp/band.json", "w"); fputs(buf, f); fclose(f);
+    CHECK(band_json_build(buf, 40, "pedro", pk, 2, 6500) == 0, "too small buffer -> 0");
+    pk[0].ts_ms = 0xFFFFFF00u;                        /* uptime wrapped after the reading */
+    band_json_build(buf, sizeof buf, "pedro", pk, 1, 100);
+    CHECK(strstr(buf, "\"age_ms\":356") != NULL, "age survives uint32 wrap: %s", buf);
+
+    uint8_t h[44]; wav_header(h, 16000, 32000);
+    f = fopen("/tmp/hdr.bin", "wb"); fwrite(h, 1, 44, f); fclose(f);
+
+    uint8_t r[16]; for (int i = 0; i < 16; i++) r[i] = (uint8_t)(i * 17);
+    char u[37]; uuid_from_random(u, r);
+    CHECK(strlen(u) == 36 && u[14] == '4' && strchr("89ab", u[19]), "uuid v4 shape %s", u);
+}
+
 int main(void)
 {
     test_nmea();
     test_hr();
+    test_band_json();
     printf(fails ? "%d FAILED\n" : "all host tests passed\n", fails);
     return fails != 0;
 }
