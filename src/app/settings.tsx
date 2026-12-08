@@ -7,6 +7,7 @@ import { Card } from '@/components/Card';
 import { Screen, ScreenHeader } from '@/components/Screen';
 
 import { useFamily } from '@/data/FamilyProvider';
+import { cloudUnavailableReason } from '@/devices/esp32Cloud';
 import { statusLine } from '@/data/format';
 import { useMessages } from '@/messaging/MessagesProvider';
 import { colors, fonts, space } from '@/theme';
@@ -169,7 +170,7 @@ export default function SettingsScreen() {
           <Row
             icon="wifi"
             iconColor={nico.live.status === 'connected' ? colors.primary : colors.inkSoft}
-            title={`${nico.name}'s ${nico.live.source === 'simulated' ? 'simulated signal' : 'ESP32 sensor'}`}
+            title={`${nico.name}'s ${nico.live.source === 'simulated' ? 'simulated signal' : 'Ping band'}`}
             subtitle={
               nico.live.status === 'error'
                 ? nico.live.error
@@ -182,6 +183,11 @@ export default function SettingsScreen() {
             ) : (
               <Pill label="Disconnect" onPress={disconnectEsp32} tone="muted" />
             )}
+          </Row>
+        )}
+        {__DEV__ && nico?.live && !cloudUnavailableReason() && (
+          <Row icon="hardware-chip-outline" title="Use Nico's USB bridge" subtitle="Dev only — reads the band over USB via tools/serial-bridge.js">
+            <Pill label="Use" onPress={() => connectEsp32('bridge')} tone="muted" />
           </Row>
         )}
         {__DEV__ && pedro?.live && pedro.live.source !== 'simulated' && (
