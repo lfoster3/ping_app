@@ -9,6 +9,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "output.h"
 
 #if CLOUD_ENABLED
 
@@ -21,11 +22,17 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
         s_up = false;
+        /* Common reasons: 201 = network not found (wrong name, 5 GHz only, or out of range);
+         * 202 / 15 / 204 = password or security mismatch; 2 / 8 = dropped by the router. */
+        ping_printf("{\"t\":\"wifi\",\"state\":\"disconnected\",\"reason\":%d,\"retry_s\":%d}",
+                    d ? (int)d->reason : -1, (int)s_backoff_s);
         xSemaphoreGive(s_kick);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         s_up = true;
         s_backoff_s = 2;
+        ping_printf("{\"t\":\"wifi\",\"state\":\"connected\"}");
     }
 }
 
@@ -69,7 +76,10 @@ void wifi_mgr_start(void)
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &wc);
     esp_wifi_start();
-    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);          /* radio naps between beacons: big battery saver */
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    /* Shows exactly which network name the firmware has (catches typos and curly apostrophes). */
+    ping_printf("{\"t\":\"wifi\",\"state\":\"connecting\",\"ssid\":\"%s\",\"pass_len\":%d}",
+                WIFI_SSID, (int)strlen(WIFI_PASS));          /* radio naps between beacons: big battery saver */
 }
 
 bool wifi_mgr_connected(void) { return s_up; }
