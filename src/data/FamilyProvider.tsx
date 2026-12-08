@@ -8,6 +8,7 @@ import { createMonitor } from '@/devices/monitor';
 import { createSimulatedLocationFeed } from '@/devices/simulatedLocation';
 import { createSimulatedMonitor } from '@/devices/simulated';
 import { createSimulatedEsp32Feed, createWebSocketEsp32Feed, type Esp32Feed } from '@/devices/esp32';
+import { cloudUnavailableReason, createCloudEsp32Feed } from '@/devices/esp32Cloud';
 import { emptyZoneCounts, minutesSince, zoneOf, type ZoneCounts } from './format';
 import { DEFAULT_ME_ID, initialAlerts, initialMembers, LOADED_AT, NOW_MIN, nicoProfile, pedroProfile, places } from './mock';
 import { lookupBuilding, type Building } from './buildings';
@@ -283,8 +284,12 @@ type FamilyContextValue = {
   /** Connect Pedro's WHOOP over BLE (or simulated signal). */
   connectBle: (source: 'ble' | 'simulated') => void;
   disconnectBle: () => void;
-  /** Connect Nico's ESP32 sensor. No arg = real hardware via bridge; 'simulated' for fake data. */
-  connectEsp32: (mode?: 'simulated') => void;
+  /**
+   * Connect Nico's ESP32 band. No arg = the real band over the cloud (Wi-Fi) when Supabase is
+   * configured, otherwise via the USB serial bridge. 'bridge' forces the USB bridge;
+   * 'simulated' is fake data.
+   */
+  connectEsp32: (mode?: 'simulated' | 'bridge') => void;
   disconnectEsp32: () => void;
 };
 
@@ -437,9 +442,14 @@ export function FamilyProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // ── Nico ESP32 connection ─────────────────────────────────────
-  const connectEsp32 = useCallback((mode?: 'simulated') => {
+  const connectEsp32 = useCallback((mode?: 'simulated' | 'bridge') => {
     esp32Ref.current?.disconnect();
-    const feed = mode === 'simulated' ? createSimulatedEsp32Feed() : createWebSocketEsp32Feed();
+    const feed =
+      mode === 'simulated'
+        ? createSimulatedEsp32Feed()
+        : mode === 'bridge' || cloudUnavailableReason()
+          ? createWebSocketEsp32Feed()
+          : createCloudEsp32Feed();
     esp32Ref.current = feed;
     // Start Nico's indoor tracking fresh from the sensor's own readings.
     indoorTracks.current.delete('nico');
