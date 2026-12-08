@@ -4,6 +4,38 @@ A family "Whoop": parents see where their kids are and how they're doing (heart 
 
 Built with Expo (React Native + TypeScript) and Expo Router.
 
+## The Ping band (ESP32): heart rate, GPS and voice
+
+The band's firmware lives in `ping_firmware/` (ESP-IDF, C). Nico is the app's live band member. There are two ways
+for its readings to reach the app:
+
+```
+Wi-Fi (wireless, battery):  band --HTTPS--> Supabase (band_telemetry, voice-note) --realtime--> app
+USB bridge (bench / dev):   band --USB--> node tools/serial-bridge.js --WebSocket--> app
+```
+
+**Wi-Fi (default when Supabase is configured)**
+
+1. Apply `supabase/migrations/20261109000000_band_telemetry.sql` and deploy the function:
+   `supabase db push`, `supabase functions deploy band-telemetry`.
+2. Flash the band with Wi-Fi enabled: copy `ping_firmware/main/secrets.example.h` to `secrets.h`, fill it in, and follow
+   `ping_firmware/README.md`.
+3. In the app, open Nico's card (or Settings) and tap **Connect Band**. Heart rate and position then arrive every few
+   seconds. Voice messages recorded with the band's button show up in the sender's chat like phone voice notes.
+
+The band only connects while it is in range of the configured 2.4 GHz network (a phone hotspot works). Out of range it
+keeps the last ~2 minutes of readings and any unsent voice message and sends them when it reconnects.
+
+**USB bridge (dev)**
+
+Flash the band without `secrets.h`, plug it into your computer, close any serial monitor, then run
+`node tools/serial-bridge.js COM3` (your port). In dev builds, **Settings > Use Nico's USB bridge** connects to it. The
+bridge relays heart rate and GPS only; to also forward voice messages from a USB-connected band, run
+`python ping_firmware/tools/ping_bridge.py COM3 --to mom` instead (it posts to the same Supabase endpoints; do not run
+both bridges).
+
+Use one path at a time: a band uploading over Wi-Fi *and* a bridge posting the same data sends everything twice.
+
 ## Run it
 
 ```bash
